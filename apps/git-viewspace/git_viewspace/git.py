@@ -4,6 +4,7 @@ import os
 import shutil
 import stat
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -903,81 +904,63 @@ class Git:
                 detail=", ".join(unexpected[:20]),
             )
 
-    def _stage_compact(self, repository, base_commit, manifest, roots, reset_index):
+    def stage_manifest(self, repository, base_commit, manifest, *, reset_index=True):
+        """Derive the expected tree without carrying any checkout stat cache.
+
+        Overlay replay can reuse the inode, size and whole-second timestamps of
+        the file just checked out. Even a clean diff after ordinary git-add is
+        then not evidence that the index contains the replayed bytes.
+        """
+        roots = self._staging_roots(manifest)
         index = Path(repository).resolve() / ".git" / "index"
         lock = index.with_name("index.lock")
         try:
             handle = lock.open("xb")
         except FileExistsError as error:
             raise GitViewspaceError("GIT_FAILED", "Git index is locked", detail=str(lock)) from error
-        environment = {"GIT_INDEX_FILE": str(lock)}
         nested_lock = lock.with_name("index.lock.lock")
         installed = False
-        nested_available = not nested_lock.exists()
 
-        def run(arguments, **kwargs):
+        def run(path, arguments, **kwargs):
             return self._repo_with_environment(
-                repository, arguments, environment_overrides=environment, **kwargs,
+                repository, arguments, environment_overrides={"GIT_INDEX_FILE": str(path)}, **kwargs,
             )
 
         try:
             with handle, index.open("rb") as source:
                 shutil.copyfileobj(source, handle)
-            if not nested_available:
+            if nested_lock.exists():
                 raise GitViewspaceError("GIT_FAILED", "temporary Git index is locked", detail=str(nested_lock))
             if reset_index:
-                run(("reset", "--mixed", base_commit))
-            run(("--literal-pathspecs", "add", "-A", "--force",
-                 "--pathspec-from-file=-", "--pathspec-file-nul"),
-                input_bytes=b"".join(path.encode("utf-8") + b"\0" for path in roots))
-            delta = run(("diff-index", "--cached", "--name-status", "-z", "--no-renames",
-                         "--no-ext-diff", "--no-textconv", base_commit, "--")).stdout
-            self._validate_staging_delta(delta, manifest)
-            tree = self._oid_from_result(run(("write-tree",)), "index tree identity")
+                run(lock, ("reset", "--mixed", base_commit))
+            # read-tree into a *nonexistent* index: no cached stat matches,
+            # even on Git builds ignoring nanoseconds. Keep native Git handling
+            # of filters, modes, links, removals and file/directory transitions.
+            with tempfile.TemporaryDirectory(dir=index.parent, prefix="stage-") as directory:
+                proof = Path(directory) / "index"
+                run(proof, ("read-tree", base_commit))
+                if roots:
+                    run(proof, ("--literal-pathspecs", "add", "-A", "--force",
+                                "--pathspec-from-file=-", "--pathspec-file-nul"),
+                        input_bytes=b"".join(path.encode("utf-8") + b"\0" for path in roots))
+                delta = run(proof, ("diff-index", "--cached", "--name-status", "-z", "--no-renames",
+                                    "--no-ext-diff", "--no-textconv", base_commit, "--")).stdout
+                self._validate_staging_delta(delta, manifest)
+                expected = self._oid_from_result(run(proof, ("write-tree",)), "manifest tree identity")
+
+            # Carry stat information only for unchanged entries, so subsequent
+            # status checks need not reread the entire repository.
+            run(lock, ("read-tree", "-m", "-i", expected))
+            tree = self._oid_from_result(run(lock, ("write-tree",)), "index tree identity")
+            if tree != expected:
+                raise GitViewspaceError("INDEX_DIVERGED", "staged tree differs from manifest content")
             os.replace(lock, index)
             installed = True
             return tree
         finally:
             if not installed:
-                if nested_available:
-                    nested_lock.unlink(missing_ok=True)
+                # Git owns any nested lock. Never unlink another writer's lock.
                 lock.unlink(missing_ok=True)
-
-    def stage_manifest(self, repository, base_commit, manifest, *, reset_index=True):
-        roots = self._staging_roots(manifest)
-        if roots is not manifest:
-            return self._stage_compact(repository, base_commit, manifest, roots, reset_index)
-        # Only an uninterrupted compound advance may reuse prepare_sync_checkout's proof.
-        if reset_index:
-            self.run(
-                (
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "-C",
-                    repository,
-                    "reset",
-                    "--mixed",
-                    base_commit,
-                )
-            )
-        if manifest:
-            payload = b"".join(path.encode("utf-8") + b"\0" for path in manifest)
-            self.run(
-                (
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "-C",
-                    repository,
-                    "--literal-pathspecs",
-                    "add",
-                    "-A",
-                    "--force",
-                    "--pathspec-from-file=-",
-                    "--pathspec-file-nul",
-                ),
-                input_bytes=payload,
-            )
-        return self.index_tree(repository)
 
     def commit_index(
         self,

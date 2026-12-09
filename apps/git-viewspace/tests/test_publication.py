@@ -88,11 +88,12 @@ class PublicationTests(unittest.TestCase):
                 self.assertIsNone(daemon.store.repository_operation)
         self.assertEqual(len(set(trees)), 1)
         self.assertEqual(counts["fresh"]["resets"], 0)
-        self.assertEqual(counts["fresh"]["index_reads"], 2)
+        # One additional tree computation proves manifest content without stat reuse.
+        self.assertEqual(counts["fresh"]["index_reads"], 3)
         self.assertEqual(counts["resumed-sync"]["resets"], 1)
-        self.assertEqual(counts["resumed-sync"]["index_reads"], 3)
-        self.assertEqual(counts["resumed-stage"]["index_reads"], 4)
-        self.assertEqual(counts["individual"]["index_reads"], 5)  # Separate clean verifies again.
+        self.assertEqual(counts["resumed-sync"]["index_reads"], 4)
+        self.assertEqual(counts["resumed-stage"]["index_reads"], 5)
+        self.assertEqual(counts["individual"]["index_reads"], 6)  # Separate clean verifies again.
         self.assertLess(counts["fresh"]["commands"], counts["resumed-sync"]["commands"])
         print("publication Git command counts:", counts)
 
