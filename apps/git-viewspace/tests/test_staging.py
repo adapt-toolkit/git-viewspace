@@ -40,6 +40,60 @@ class StagingTests(unittest.TestCase):
         with patch.object(Git, '_staging_roots', return_value=['data']):
             return self.git.stage_manifest(self.repo, self.base, manifest, reset_index=reset)
 
+    def test_false_clean_same_size_replacement(self):
+        # Make the collision deterministic on nanosecond-aware Git too.
+        self.git._repo(self.repo, ('config','core.trustctime','false'))
+        self.git._repo(self.repo, ('config','core.checkStat','minimal'))
+        path = self.repo / 'data/edit'
+        for compact, reset in ((False, False), (False, True), (True, False), (True, True)):
+            with self.subTest(compact=compact, reset=reset):
+                self.write('data/edit', 'base')
+                os.utime(path, (1000000000, 1000000000))
+                self.git._repo(self.repo, ('add','data/edit'))
+                other = path.with_suffix('.tmp')
+                other.write_text('next')
+                os.utime(other, (1000000000, 1000000000))
+                other.replace(path)
+                self.git._repo(self.repo, ('add','data/edit'))
+                self.assertEqual(self.git._repo(self.repo, ('show',':data/edit')).stdout, b'base')
+                self.assertEqual(self.git.unstaged_paths(self.repo), ())
+                tree = (self.stage(['data/edit'], reset) if compact else
+                        self.git.stage_manifest(self.repo, self.base, ['data/edit'], reset_index=reset))
+                self.assertEqual(self.git._repo(self.repo, ('show',tree+':data/edit')).stdout, b'next')
+                self.assertEqual(self.git.index_tree(self.repo), tree)
+
+    def test_install_mismatch_preserves_index(self):
+        self.write('data/edit','next')
+        before = (self.repo/'.git/index').read_bytes()
+        original = self.git._repo_with_environment
+
+        def drop_install(repo, args, **kwargs):
+            if args[:2] == ('read-tree', '-m'):
+                return None
+            return original(repo, args, **kwargs)
+
+        with patch.object(self.git, '_repo_with_environment', side_effect=drop_install):
+            with self.assertRaises(GitViewspaceError) as caught:
+                self.git.stage_manifest(self.repo, self.base, ['data/edit'])
+        self.assertEqual(caught.exception.code, 'INDEX_DIVERGED')
+        self.assertEqual((self.repo/'.git/index').read_bytes(), before)
+        self.assertFalse((self.repo/'.git/index.lock').exists())
+
+    def test_late_nested_lock_is_not_ours_to_remove(self):
+        nested = self.repo / '.git/index.lock.lock'
+        original = self.git._repo_with_environment
+
+        def contend(repo, args, **kwargs):
+            if args[:2] == ('read-tree', '-m'):
+                nested.write_bytes(b'other writer')
+            return original(repo, args, **kwargs)
+
+        with patch.object(self.git, '_repo_with_environment', side_effect=contend):
+            with self.assertRaises(GitViewspaceError):
+                self.git.stage_manifest(self.repo, self.base, ['data/edit'])
+        self.assertEqual(nested.read_bytes(), b'other writer')
+        self.assertFalse((self.repo/'.git/index.lock').exists())
+
     def test_native_tree_equivalence_and_repeated_stage(self):
         self.write('data/edit','changed')
         (self.repo/'data/delete').unlink()
