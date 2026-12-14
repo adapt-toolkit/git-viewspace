@@ -247,9 +247,19 @@ manifest. It does not stage or commit.
 git-viewspace --root <root> view stage <view> [--ensure-view-id=<view-id>]
 ```
 
-Resets the real index to the sync base and stages the recorded manifest using
-literal, NUL-delimited `git add -A --force` semantics. It verifies that no
-changed or untracked path remains and records the resulting index tree.
+Stages the recorded manifest from the sync base in a new temporary index using
+literal, NUL-delimited `git add -A --force` semantics. This reads content even
+when replay reused a file's size, inode and whole-second timestamps. Broad
+execution roots may cost additional reads; the staged delta must still fit the
+exact manifest. The replacement index must match that tree before installation.
+The manager also checks for remaining changed or untracked paths.
+
+When upgrading an older manager, drain transitions first. A previously saved
+stage or next commit is not re-proved by installing new code. Preserve and
+reconcile outstanding work before resuming it. If missed writes are suspected,
+compare checkout bytes to the committed tree independently of cached Git status
+and preserve differences before recovery. Staging proves the current manifest,
+not unrelated paths or historical commits.
 
 See [Behavior and limitations](behavior.md#gitignore-and-unconditional-staging)
 before relying on ordinary `.gitignore` behavior.
